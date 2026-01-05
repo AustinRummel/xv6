@@ -1,18 +1,17 @@
 #include "types.h"
 #include "riscv.h"
-#include "defs.h"
 #include "param.h"
+#include "defs.h"
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
-#include "vm.h"
 
 uint64
 sys_exit(void)
 {
   int n;
   argint(0, &n);
-  kexit(n);
+  exit(n);
   return 0;  // not reached
 }
 
@@ -25,7 +24,7 @@ sys_getpid(void)
 uint64
 sys_fork(void)
 {
-  return kfork();
+  return fork();
 }
 
 uint64
@@ -33,46 +32,30 @@ sys_wait(void)
 {
   uint64 p;
   argaddr(0, &p);
-  return kwait(p);
+  return wait(p);
 }
 
 uint64
 sys_sbrk(void)
 {
   uint64 addr;
-  int t;
   int n;
 
   argint(0, &n);
-  argint(1, &t);
   addr = myproc()->sz;
-
-  if(t == SBRK_EAGER || n < 0) {
-    if(growproc(n) < 0) {
-      return -1;
-    }
-  } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
-    if(addr + n < addr)
-      return -1;
-    if(addr + n > TRAPFRAME)
-      return -1;
-    myproc()->sz += n;
-  }
+  if(growproc(n) < 0)
+    return -1;
   return addr;
 }
 
 uint64
-sys_pause(void)
+sys_sleep(void)
 {
   int n;
   uint ticks0;
 
+
   argint(0, &n);
-  if(n < 0)
-    n = 0;
   acquire(&tickslock);
   ticks0 = ticks;
   while(ticks - ticks0 < n){
@@ -86,13 +69,49 @@ sys_pause(void)
   return 0;
 }
 
+
+#ifdef LAB_PGTBL
+int
+sys_pgaccess(void)
+{
+  //Lấy tham số thứ nhất lưu ở thanh ghi a_0 là địa chỉ ảo bắt đầu trang người dùng
+  uint64 base;
+  argaddr(0,&base);
+  //Lấy tham số thứ hai là số trâng ở thanh ghi a_1
+  int numOfPage;
+  argint(1, &numOfPage);
+  //Lấy tham số thứ ba là địa chỉ con trỏ buffer (64-bit) ở thanh ghi a2
+  uint64 userMask;
+  argaddr(2, &userMask);
+
+  uint64 result = 0;
+  struct proc *p = myproc();
+
+  for(int i = 0; i < numOfPage; i++)
+  {
+    uint64 virtualAddr = base + 4096*i;
+
+    pte_t *pte = walk(p->pagetable, virtualAddr, 0);
+
+    if(pte != 0 && (*pte & PTE_A))
+    {
+      result |= (1L << i);
+      *pte = *pte & ~PTE_A;
+    }
+  }
+  if(copyout(p->pagetable, userMask, (char *)&result, sizeof(result)) < 0)
+    return -1;
+  return 0;
+}
+#endif
+
 uint64
 sys_kill(void)
 {
   int pid;
 
   argint(0, &pid);
-  return kkill(pid);
+  return kill(pid);
 }
 
 // return how many clock tick interrupts have occurred
@@ -106,4 +125,19 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_setvmprintflag(void)
+{
+  int flag;
+  // Lấy đối số thứ nhất (flag) từ userspace
+  argint(0, &flag);
+
+  struct proc *p = myproc();
+  
+  // Thiết lập cờ in bảng trang trong struct proc
+  p->print_pagetable = (flag != 0); 
+  
+  return 0; // Thành công
 }
