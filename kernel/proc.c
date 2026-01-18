@@ -6,6 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 
+static int rr_next[NQUEUE] = {0,0,0,0};  // Pointer for RR per queue
+
+int time_quantum[NQUEUE] = {4, 8, 16, 32};   // Time quantum
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -124,6 +128,12 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // MLFQ initialization
+  p->priority   = 0;   // highest priority
+  p->ticks_used = 0;   // no CPU time used yet
+  p->wait_ticks = 0;   // no waiting yet
+  // End of MLFQ initialization
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -424,42 +434,54 @@ kwait(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p;
   struct cpu *c = mycpu();
 
+  // No process is running on this CPU initially.
   c->proc = 0;
   for(;;){
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+
+    // Enable interrupts while searching for a runnable process.
     intr_on();
-    intr_off();
 
-    int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    int ran = 0;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+    // Iterate over priority levels from highest (0) to lowest (NQUEUE-1).
+    // Always select the highest-priority RUNNABLE process.
+    for(int lvl = 0; lvl < NQUEUE && ran == 0; lvl++){
+      int start = rr_next[lvl];
+
+      // Round-robin scan of the process table for this priority level.
+      for(int off = 0; off < NPROC; off++){
+        int idx = (start + off) % NPROC;
+        struct proc *p = &proc[idx];
+
+        acquire(&p->lock);
+
+        // Select the first RUNNABLE process at this priority level.
+        if(p->state == RUNNABLE && p->priority == lvl){
+          p->state = RUNNING;   // Switch the process to RUNNING state.
+          p->wait_ticks = 0;          // Reset waiting time since the process is now executing.
+          rr_next[lvl] = (idx + 1) % NPROC;   // Advance round-robin pointer for fairness within this queue.
+
+          // Context switch to the selected process.
+          c->proc = p;
+          swtch(&c->context, &p->context);
+          c->proc = 0;
+
+          ran = 1;
+          release(&p->lock);
+          break;
+        }
+        release(&p->lock);
       }
-      release(&p->lock);
     }
-    if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    // If no RUNNABLE process exists at any priority level,
+    // put the CPU in low-power wait state until the next interrupt.
+    if(!ran)
       asm volatile("wfi");
-    }
   }
+
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -556,7 +578,7 @@ sleep(void *chan, struct spinlock *lk)
 
   // Go to sleep.
   p->chan = chan;
-  p->state = SLEEPING;
+  p->state = SLEEPING; 
 
   sched();
 
@@ -576,13 +598,11 @@ wakeup(void *chan)
   struct proc *p;
 
   for(p = proc; p < &proc[NPROC]; p++) {
-    if(p != myproc()){
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
-        p->state = RUNNABLE;
+        p->state = RUNNABLE; 
       }
       release(&p->lock);
-    }
   }
 }
 
